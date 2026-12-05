@@ -1,0 +1,91 @@
+# RokuKit and ECP Conventions
+
+Canonical conventions and traps for the `RokuKit/` Swift package: the ECP client, discovery, models, saved-device persistence, and how its tests are built. Protocol facts (endpoints, key strings) stay in `ROKU_REMOTE_PROJECT_ROADMAP.md` section 1.1, and numeric values stay in `docs/references/architecture.md` section "Key Numbers".
+
+## Package Rules
+
+- **Manifest:** `RokuKit/Package.swift` declares one library target (`RokuKit`) and one test target (`RokuKitTests`). It has no package dependencies, no resources and no `swiftSettings`. macOS is listed as a platform so that `swift test` runs on a Mac without a simulator.
+- **Allowed imports:** The sources import `Foundation`, `Network` (only in `RokuKit/Sources/RokuKit/Discovery/SSDPDiscoverer.swift`), `Darwin` behind `#if canImport(Darwin)` (only in `RokuKit/Sources/RokuKit/Discovery/NetworkInfo.swift`) and `FoundationNetworking` behind `#if canImport(FoundationNetworking)` (only in `RokuKit/Sources/RokuKit/ECP/ECPClient.swift`). Nothing else: no UIKit, no SwiftUI, no third-party module. The invariant is stated in `docs/references/non-negotiables.md` section "Non-Negotiables".
+- **Shape of networking API:** Every networking entry point is either an `async throws` method on `ECPClient` or a function that returns `AsyncStream<RokuDevice>` (`SubnetScanner.scan()`, `SSDPDiscoverer.discover()`, `DiscoveryCoordinator.discover()`). Ending iteration of a stream cancels the work behind it through `onTermination`, except the per-reply lookup tasks in `SSDPDiscoverer`, which are unstructured and are not cancelled.
+- **Pure logic apart from sockets and system calls:** `SSDP` (parser) is separate from `SSDPDiscoverer` (socket), `SubnetMath` (arithmetic) from `SubnetScanner`, and `LocalNetworkInfoProviding` stands in front of `getifaddrs`. The source comments give testability as the reason. Keep parsing out of the type that owns the socket.
+- **Access levels:** What the app uses is `public`. The helpers `SSDP`, `AppsXMLParser`, `XMLDictionaryParser` and `ECPClient.encode(character:)` are internal. Tests reach `SSDP`, `AppsXMLParser` and `encode(character:)` through `@testable import RokuKit`. No test names `XMLDictionaryParser`: it is exercised only through `DeviceInfo.parse`.
+- **Device identity:** A Roku is identified by its serial number, never by its IP. De-duplication and persistence both key on it.
+- **Concurrency markers:** `ECPClient` and `SSDPDiscoverer` are `@unchecked Sendable`. `SSDPDiscoverer.isEnabled` is a mutable static with no synchronization.
+- **Stale wording:** Statements in the roadmap or in source comments that no longer match this package are listed in `docs/references/spec-drift.md` sections "Roadmap" and "App and Package Docs".
+
+## ECP Client
+
+- **Endpoints and keys:** The endpoint table and the key list are in `ROKU_REMOTE_PROJECT_ROADMAP.md` section 1.1. `ECPClient` has one method per endpoint in that table except `/search/browse`, which has none.
+- **One place builds the URL:** The private `ECPClient.request(ip:path:method:)` builds `http://{ip}:{ECPClient.port}{path}`, and every public query and command method calls it (`makeSession` and `init` send nothing). A new endpoint is a new public method that passes a path to `request`. Assembling an ECP URL anywhere else, in the package or in the app, breaks rule 4 in `docs/references/non-negotiables.md` section "Non-Negotiables".
+- **No input checking:** `ip` and `appID` are interpolated into the URL string as given, with no validation or encoding. `AppState.connectManually` checks typed input with `SubnetMath.toUInt32` before it calls the client.
+- **Timeouts are a property of the session:** `ECPClient.makeSession(timeout:protocolClasses:)` is the only place a timeout is set. It creates an ephemeral configuration, sets `timeoutIntervalForRequest` and `timeoutIntervalForResource` to the same value, and sets `waitsForConnectivity` to false. No method takes a timeout argument. Icon downloads go through the same session as key presses, so they get the same limit.
+- **Where each timeout lives:** The command timeout is the default value of the `timeout` parameter of `makeSession`. The probe timeout exists only inside the default `client` argument of `SubnetScanner.init`. The SSDP listen window is the default `window` of `SSDPDiscoverer.init`. None is a shared constant. Values: `docs/references/architecture.md` section "Key Numbers".
+- **Trap, custom client in the scanner:** Passing your own `ECPClient` to `SubnetScanner` replaces the probe timeout with that client's session timeout. A plain `ECPClient()` carries the command timeout. `SubnetScannerTests` passes `timeout:` explicitly when it builds its mock session.
+- **Sessions are never invalidated:** Each default-constructed `ECPClient`, `SubnetScanner`, `SSDPDiscoverer` and `DiscoveryCoordinator` creates new `URLSession` objects, and nothing under `RokuKit/` calls an invalidate method. `AppState.startScan` builds a new `DiscoveryCoordinator()` for every scan.
+- **Success:** Any HTTP status from 200 through 299 is success. The response body is not inspected for commands. There are no retries at this layer.
+- **Errors:** `request` throws `ECPError.invalidURL` when the string is not a URL, `.invalidResponse` when the response is not HTTP, and `.httpError(statusCode:)` for a status outside that range. `.decodingFailed` comes only from `DeviceInfo.parse`. Timeouts and unreachable hosts are not `ECPError`: whatever `URLSession.data(for:)` throws passes through unchanged.
+- **Status 403 is load-bearing:** `AppState` matches `ECPError.httpError(403)` to detect Limited mode (`ROKU_REMOTE_PROJECT_ROADMAP.md` section 1.4). Keep statuses outside the success range mapped to `.httpError(statusCode:)`.
+- **`typeText` and `Lit_`:** `typeText(_:ip:)` sends one POST per Swift `Character` to `/keypress/Lit_{encoded}` and awaits each before the next, so order is kept. It throws at the first failure, which leaves the already sent prefix typed on the Roku. It writes the path itself and does not go through `ECPKey`.
+- **`Lit_` encoding:** `ECPClient.encode(character:)` percent-encodes every UTF-8 byte of the character except ASCII letters, digits and `-`, `.`, `_`, `~`, using uppercase hex. `ECPClientTests` pins a space as `%20`, the symbols `&`, `/` and `+` as encoded, and 2, 3 and 4 byte UTF-8 sequences.
+- **Query results:** `apps(ip:)` never throws a decoding error, because `AppsXMLParser` returns an empty list for empty or non-XML input and skips entries with no `id` or an empty name. An empty list can therefore also mean the body was not an apps document. `activeApp(ip:)` and `icon(appID:ip:)` return the raw response `Data`.
+
+## Discovery
+
+- **Strategy:** The two strategies and the decision rule are in `ROKU_REMOTE_PROJECT_ROADMAP.md` section 1.2. The bullets below say what the code does.
+- **Two sources, no fallback branch:** `DiscoveryCoordinator.init(client:scanner:ssdp:)` registers two sources, `ssdp.discover()` and `scanner.scan()`. `discover()` starts every source at the same time in a task group and finishes when all of them have finished. Nothing orders the sources or waits for one to fail. "Fallback" only means that the SSDP stream yielded nothing.
+- **Trap, the `client` argument:** In that initializer `client` is passed only to the default `SSDPDiscoverer`. The scanner keeps its own client, so a custom client given to the coordinator does not change the scan probes.
+- **De-duplication:** Each `discover()` call creates a fresh `DeviceDeduplicator` and keeps the first device seen for each serial number. A later report of the same serial is dropped, even when its IP differs.
+- **SSDP is off:** `SSDPDiscoverer.isEnabled` is a `public static var` that defaults to `false`. `discover()` checks it first. When it is false the stream finishes at once and no socket is created. No tracked file sets it to `true`, so today every discovered device comes from the subnet scan.
+- **Do not change the default:** `SSDPDiscovererDisabledTests` asserts that `isEnabled` is `false` and that the stream finishes empty.
+- **Switching SSDP on:** The doc comment on `isEnabled` says the app sets it to `true` once the multicast entitlement is granted and added to the target. Whether to do that is an open item in `APP_STORE_CHECKLIST.md` section 2. The code has no runtime entitlement or capability detection, only this flag.
+- **SSDP must soft-fail:** When enabled, the stream finishes on a send error, on connection state `.failed` or `.cancelled`, on a receive error, and always when the `window` timer fires. It never throws. Discovery has to keep working on the subnet scan alone.
+- **SSDP replies:** `SSDP.ip(fromResponse:)` takes only the host of the reply's LOCATION header. The port in LOCATION is ignored. Each host is then resolved with `client.deviceInfo(ip:)` in its own unstructured `Task`, and the window timer does not wait for those tasks.
+- **Subnet scan:** `SubnetScanner.scan()` reads address and netmask from `LocalNetworkInfoProviding.primaryIPv4()`, takes the host list from `SubnetMath.hosts(address:netmask:)`, and probes each host with `client.deviceInfo(ip:)`. At most `maxConcurrent` probes are in flight (floor of 1), and a new probe starts each time one completes.
+- **How non-Roku hosts are dropped:** A probe maps any thrown error to nil, and `DeviceInfo.parse` throws when the answer has no `serial-number`. A host that answers on the ECP port with something else is ignored for that reason.
+- **Host list:** `SubnetMath.hosts` leaves out the network address, the broadcast address and the device's own address. It returns an empty list for a /31, a /32, an all-zero mask, or a malformed address or netmask.
+- **Size cap:** When the netmask implies more usable hosts than `SubnetMath.maxHosts`, the mask is replaced by the /24 that contains the device's own address. This is a cap, not a "scan a /24" rule: a /23 or a /22 is under the cap and is probed in full. `SubnetMathTests` covers /24, /28, /16, /31, /32 and a zero mask, and nothing between /24 and /16.
+- **No interface:** When `primaryIPv4()` returns nil the scan finishes empty at once. A consumer cannot tell that apart from "no Roku found".
+- **Interface choice:** `SystemNetworkInfo` returns `en0` when it has an up, running, non-loopback IPv4 address, otherwise the first such interface of any name. Where `Darwin` cannot be imported it returns nil.
+
+## Models and Persistence
+
+- **`RokuDevice` equality trap:** `id` is the serial number, but `==` and hashing are synthesized over all five stored properties. The same Roku with a new IP or name is not equal to its old value, and `ConnectionState` equality inherits that. To ask "is this the same Roku", compare `serialNumber`, as `AppState.upsert` and `SavedDeviceStore` do.
+- **`DeviceInfo.parse`:** Throws `ECPError.decodingFailed` unless the document has a non-empty `serial-number`. The name falls back in this order: `friendly-device-name`, `user-device-name`, `default-device-name`, `model-name`, then the literal `Roku`. `isTV` is true only when the `is-tv` text is exactly `true`.
+- **`XMLDictionaryParser`:** Flattens every element to a name and text pair. The first occurrence of a name wins and elements with empty text are dropped.
+- **`ECPKey`:** Raw values are the exact ECP key strings from `ROKU_REMOTE_PROJECT_ROADMAP.md` section 1.1, and the client interpolates `rawValue` straight into the path. `ECPClientTests.testEveryECPKeyRawValueBuildsAValidURL` walks `allCases`, so a new case is checked without a new test.
+- **TV-only keys:** `ECPKey.requiresTV` is true for the volume, power, channel and input keys. Nothing calls it today: the remote screen branches on `RokuDevice.isTV`. See `docs/references/app-ui.md` section "Remote and Input".
+- **Connection types:** `ConnectionState` and `ConsecutiveFailureTracker` are defined in the package and tested in `RokuKit/Tests/RokuKitTests/ConnectionLogicTests.swift`. How the app uses them: `docs/references/architecture.md` section "Data Paths".
+- **`ConsecutiveFailureTracker`:** `recordFailure()` returns true on every failure at or past the threshold, not only on the first one, until `recordSuccess()` or `reset()`. `AppState.beginRecovery` returns early when a recovery task already exists. The threshold is clamped to at least 1.
+- **What is persisted:** `SavedDeviceStore` writes to `UserDefaults` (`.standard` unless another instance is passed to `init(defaults:)`) under two keys: `rokukit.savedDevices`, a JSON-encoded `[RokuDevice]` stored as `Data`, and `rokukit.lastConnectedSerial`, a `String`. It is the only type in the package that persists anything.
+- **Keys are load-bearing:** Both keys are private string literals in `SavedDeviceStore`, and `SavedDeviceStoreTests.testCorruptDataYieldsEmptyList` repeats `rokukit.savedDevices` as a literal. Reading under a renamed key returns nothing for devices saved under the old one.
+- **Decode failure is silent:** `devices` decodes the whole array on every read and returns an empty list when decoding fails. The next `save` then overwrites the stored blob. The synthesized `Codable` of `RokuDevice` is the stored format, so a change to its stored properties that breaks decoding empties the saved list with no error.
+- **Store behaviour:** `save` inserts or updates by serial and keeps the existing position. `setLastConnected` also saves the device. Only the serial is stored for last-connected, and `lastConnected` returns nil when that serial is no longer in the list. `forget(serial:)` clears the last-connected key when it matches. `rename` and `updateIP` do nothing for an unknown serial.
+
+## Testing
+
+- **Commands:** `docs/references/commands-and-tooling.md` section "Daily Commands".
+- **Suite:** XCTest only, 15 `XCTestCase` classes in the 8 files below. The tests of `LiveSmokeTests` skip by default. The counts of the last recorded run are in `docs/references/status.md` section "Current Snapshot".
+
+| File | Covers |
+|------|--------|
+| `RokuKit/Tests/RokuKitTests/ECPClientTests.swift` | Method and path for keypress, keydown, keyup, launch and device-info; path only for apps and icon; every `ECPKey`; `typeText` order and `Lit_` encoding; a 503 and a non-Roku body |
+| `RokuKit/Tests/RokuKitTests/ParsingTests.swift` | `DeviceInfo.parse`, `AppsXMLParser`, the `SSDP` parser |
+| `RokuKit/Tests/RokuKitTests/SavedDeviceStoreTests.swift` | Save, order, last-connected, forget, rename, IP update, corrupt data |
+| `RokuKit/Tests/RokuKitTests/DiscoveryTests.swift` | `DeviceDeduplicator`, coordinator merge, SSDP disabled path, `SystemNetworkInfo`, `SubnetScanner` |
+| `RokuKit/Tests/RokuKitTests/SubnetMathTests.swift` | Address conversion and host lists |
+| `RokuKit/Tests/RokuKitTests/ConnectionLogicTests.swift` | `ConnectionState`, `ConsecutiveFailureTracker` |
+| `RokuKit/Tests/RokuKitTests/LiveSmokeTests.swift` | Real hardware, skipped by default |
+| `RokuKit/Tests/RokuKitTests/RokuKitTests.swift` | `RokuKit.version` is not empty |
+
+- **HTTP mock:** `RokuKit/Tests/RokuKitTests/Support/MockURLProtocol.swift` is injected with `ECPClient.makeSession(protocolClasses: [MockURLProtocol.self])`. Set the answer with `MockURLProtocol.succeed(with:)` (status 200 plus data), `fail(statusCode:)`, or by assigning `handler`. Assert on the method and URL of `MockURLProtocol.recordedRequests`.
+- **Reset the mock every time:** `handler` and the request log are process-wide statics. Call `MockURLProtocol.reset()` in `setUp` and `tearDown` (as `ECPClientTests` does) or at the start of the test with a `defer` (as `SubnetScannerTests` does). With no handler set, every request fails with `URLError(.unsupportedURL)`.
+- **Network info fake:** Conform a private struct to `LocalNetworkInfoProviding` and pass it as `networkInfo:`. `RokuKit/Tests/RokuKitTests/DiscoveryTests.swift` has `NoNetwork` and `TinySubnet` (a /30 with one other host).
+- **Coordinator seam:** `DiscoveryCoordinator.init(sources:)` takes closures that return an `AsyncStream<RokuDevice>`. The tests feed it streams that yield fixed devices and finish.
+- **Persistence isolation:** `SavedDeviceStoreTests` passes `UserDefaults(suiteName: "rokukit.tests.<UUID>")` to `SavedDeviceStore(defaults:)` and removes the suite in `tearDown` with `removePersistentDomain(forName:)`. No test touches `.standard`.
+- **Fixtures:** Inline strings in `RokuKit/Tests/RokuKitTests/Support/Fixtures.swift`: a Roku TV device-info, a stick device-info, an apps list and an SSDP reply. They are not bundle resources.
+- **Real system call in a unit test:** `SystemNetworkInfoTests` calls the real `getifaddrs` and returns early, counted as a pass, when the machine has no usable interface.
+- **SSDP socket path is untested:** `SSDPDiscoverer` creates its `NWConnection` directly and there is no injectable UDP transport. Only the pure `SSDP` parser and the disabled path are covered.
+- **Enabling the live smoke tests:** `LiveSmokeTests.setUpWithError` skips every test unless the environment variable `ROKU_TEST_IP` is set. `testFullControl` also skips unless `ROKU_SMOKE_FULL` is set. That check is "is set", so any value enables it, `0` included. CI sets neither variable.
+- **What the live tests do:** They use an unmocked `ECPClient()` and `SubnetScanner()`. `testFullControl` presses keys, types into search and launches the first installed channel on the real device, visible on the TV. `testSubnetScanFindsTheRoku` scans the LAN of the machine running the test and passes when at least one device is found and the whole scan finishes inside the time limit the test hardcodes. It does not check that the device is the one at `ROKU_TEST_IP`. When to run them: `docs/references/simulator-and-device-qa.md` section "Physical Roku Checks".
+- **Untested public API:** The rule that every public API has a unit test is in `docs/references/non-negotiables.md` section "Working Agreement". Some public members have no test today. That is a violation to fix, not a precedent. The live list is in `docs/references/status.md` section "Known Rough Edges".
+- **Coverage:** How CI measures and reports RokuKit line coverage is in `docs/references/commands-and-tooling.md` section "CI and Deploy".
