@@ -19,3 +19,7 @@ Package.resolved
 *.p12
 *.mobileprovision
 *.certSigningRequest
+
+# Ephemeral ICM workflow stage outputs (keep .gitkeep tracked)
+workflows/*/stages/*/output/*
+!workflows/*/stages/*/output/.gitkeep
