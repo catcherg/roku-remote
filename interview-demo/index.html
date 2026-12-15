@@ -59,16 +59,16 @@
     .row {
       flex: 1;
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 330px));
+      grid-template-columns: repeat(4, minmax(0, 300px));
       justify-content: center;
-      gap: 36px;
+      gap: 28px;
       align-items: center;
       width: 100%;
       margin: 0 auto;
     }
-    @media (max-width: 900px) {
+    @media (max-width: 1024px) {
       .row {
-        grid-template-columns: repeat(3, minmax(220px, 1fr));
+        grid-template-columns: repeat(4, minmax(220px, 1fr));
         overflow-x: auto;
         justify-content: start;
         gap: 20px;
@@ -211,8 +211,9 @@
   <script>
     const SLIDES = [
       { src: "./01-onboarding.png", num: "01", label: "Onboarding" },
-      { src: "./02-remote-screen.png", num: "02", label: "Swipe Remote" },
-      { src: "./03-channels-screen.png", num: "03", label: "Channel Launcher" },
+      { src: "./02-scanning.png", num: "02", label: "Network Discovery" },
+      { src: "./03-remote-screen.png", num: "03", label: "Swipe Remote" },
+      { src: "./04-channels-screen.png", num: "04", label: "Channel Launcher" },
     ];
 
     const gallery = document.getElementById("gallery");
