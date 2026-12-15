@@ -25,7 +25,7 @@
       min-height: 100%;
       display: flex;
       flex-direction: column;
-      padding: 28px 36px 32px;
+      padding: 28px 40px 32px;
       gap: 24px;
     }
     header {
@@ -38,7 +38,7 @@
     .brand {
       display: flex;
       align-items: baseline;
-      gap: 12px;
+      gap: 14px;
     }
     h1 {
       font-size: 22px;
@@ -59,24 +59,25 @@
     .row {
       flex: 1;
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      gap: 20px;
+      grid-template-columns: repeat(3, minmax(0, 330px));
+      justify-content: center;
+      gap: 36px;
       align-items: center;
-      max-width: 1680px;
       width: 100%;
       margin: 0 auto;
     }
-    @media (max-width: 1024px) {
+    @media (max-width: 900px) {
       .row {
-        grid-template-columns: repeat(5, minmax(220px, 1fr));
+        grid-template-columns: repeat(3, minmax(220px, 1fr));
         overflow-x: auto;
-        padding-bottom: 8px;
+        justify-content: start;
+        gap: 20px;
       }
     }
     figure {
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 14px;
       cursor: pointer;
       transition: transform 0.18s ease;
     }
@@ -84,7 +85,7 @@
     .frame {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 18px;
+      border-radius: 24px;
       padding: 10px;
       aspect-ratio: 9 / 19.5;
       display: flex;
@@ -95,25 +96,25 @@
     }
     figure:hover .frame {
       border-color: var(--teal);
-      box-shadow: 0 12px 32px rgba(15, 165, 139, 0.14);
+      box-shadow: 0 14px 36px rgba(15, 165, 139, 0.16);
     }
     .frame img {
       width: 100%;
       height: 100%;
       object-fit: contain;
-      border-radius: 11px;
+      border-radius: 16px;
       display: block;
     }
     figcaption {
       text-align: center;
-      font-size: 13px;
+      font-size: 14px;
       color: var(--muted);
       font-weight: 500;
     }
     figcaption span {
       color: var(--teal);
       font-weight: 700;
-      margin-right: 6px;
+      margin-right: 7px;
     }
 
     /* Lightbox */
@@ -130,7 +131,6 @@
     }
     .lightbox.open { display: flex; }
     .lb-inner {
-      position: relative;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -142,7 +142,7 @@
       max-height: 82vh;
       max-width: 82vw;
       object-fit: contain;
-      border-radius: 18px;
+      border-radius: 22px;
       box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
     }
     .lb-cap {
@@ -210,11 +210,9 @@
 
   <script>
     const SLIDES = [
-      { src: "./01-remote-card.png", num: "01", label: "Hero Overview" },
-      { src: "./02-remote-screen.png", num: "02", label: "Swipe Remote (TV)" },
+      { src: "./01-onboarding.png", num: "01", label: "Onboarding" },
+      { src: "./02-remote-screen.png", num: "02", label: "Swipe Remote" },
       { src: "./03-channels-screen.png", num: "03", label: "Channel Launcher" },
-      { src: "./04-privacy-card.png", num: "04", label: "Privacy Positioning" },
-      { src: "./05-privacy-screen.png", num: "05", label: "Onboarding" },
     ];
 
     const gallery = document.getElementById("gallery");
